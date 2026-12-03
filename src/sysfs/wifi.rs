@@ -155,25 +155,60 @@ impl WifiManager {
         }
     }
 
-    /// Disables 802.11 Wi-Fi radio power saving on `wlan0` so USB Wi-Fi dongles do not sleep between commands.
+    /// Disables 802.11 Wi-Fi radio power saving on `wlan0` and logs the driver and USB power state.
     ///
-    /// Attempts `iw dev wlan0 set power_save off` and falls back to `iwconfig wlan0 power off`.
-    ///
-    /// Called during Wi-Fi provisioning and when the display refresher detects a newly active IP address.
-    /// Turning off 802.11 power save prevents 150-400 ms wakeup delays when moving a slider after a brief idle pause.
+    /// Runs `iw dev wlan0 set power_save off`, falls back to `iwconfig wlan0 power off` if `iw` fails,
+    /// and prints the exit status plus the `wlan0` kernel driver and USB autosuspend settings from sysfs.
+    /// Called during provisioning and on network changes off the HTTP thread so idle Wi-Fi stalls can be
+    /// diagnosed from `journalctl` with zero runtime overhead during driving.
     pub fn disable_power_save(mock_mode: bool) {
         if mock_mode {
             return;
         }
-        let iw_ok = match Command::new("iw").args(["dev", "wlan0", "set", "power_save", "off"]).status() {
-            Ok(s) => s.success(),
-            Err(_) => false,
+        let iw_ok = match Command::new("iw").args(["dev", "wlan0", "set", "power_save", "off"]).output() {
+            Ok(out) if out.status.success() => {
+                println!("[WIFI DIAG] iw dev wlan0 set power_save off: ok");
+                true
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                eprintln!("[WIFI DIAG] iw power_save off failed ({}): {}", out.status, err.trim());
+                false
+            }
+            Err(e) => {
+                eprintln!("[WIFI DIAG] iw unavailable: {}", e);
+                false
+            }
         };
         if !iw_ok {
-            if let Err(e) = Command::new("iwconfig").args(["wlan0", "power", "off"]).status() {
-                eprintln!("[WIFI INFO] Could not disable wlan0 power save (iw/iwconfig unavailable): {}", e);
+            match Command::new("iwconfig").args(["wlan0", "power", "off"]).output() {
+                Ok(out) if out.status.success() => {
+                    println!("[WIFI DIAG] iwconfig wlan0 power off: ok");
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    eprintln!("[WIFI DIAG] iwconfig power off failed ({}): {}", out.status, err.trim());
+                }
+                Err(e) => {
+                    eprintln!("[WIFI DIAG] iwconfig unavailable: {}", e);
+                }
             }
         }
+
+        let driver = fs::read_link("/sys/class/net/wlan0/device/driver")
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "unknown".into());
+        let usb_power = fs::read_to_string("/sys/class/net/wlan0/device/../power/control")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let usb_delay = fs::read_to_string("/sys/class/net/wlan0/device/../power/autosuspend_delay_ms")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        println!(
+            "[WIFI DIAG] wlan0 driver={} usb_power={} autosuspend_delay_ms={}",
+            driver, usb_power, usb_delay
+        );
     }
 
     /// Formats a standard ConnMan `.config` INI document.

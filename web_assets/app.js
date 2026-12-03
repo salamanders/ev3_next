@@ -29,11 +29,17 @@ function saturateNorm(v, deadzone = 0.05, fullAt = 0.75) {
     return Math.sign(v) * ((abs - deadzone) / (fullAt - deadzone));
 }
 
-// Fetches a GET endpoint with a timeout and returns the unwrapped JSON body.
+// Fetches a GET endpoint with a timeout and returns the unwrapped JSON body and server proc time.
 async function getJson(url, timeoutMs) {
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return unwrap(await res.json());
+    return { data: unwrap(await res.json()), srv: parseProcMs(res) };
+}
+
+// Formats the backend X-Proc-Us timing header into milliseconds for stall diagnostics.
+function parseProcMs(res) {
+    const us = Number(res?.headers?.get("X-Proc-Us"));
+    return Number.isFinite(us) ? `${(us / 1000).toFixed(1)}ms` : "--";
 }
 
 // Toggles inline element visibility without losing stylesheet layout rules.
@@ -72,7 +78,7 @@ class WidgetRegistry {
     // Queries the backend for widget script names present on disk.
     async init() {
         try {
-            const list = await getJson("/api/widgets", 1500);
+            const { data: list } = await getJson("/api/widgets", 1500);
             if (Array.isArray(list)) this.availableTypes = list;
         } catch (err) {
             console.error("Widget discovery failed:", err);
@@ -122,8 +128,13 @@ class EV3App {
         this.cmdSeq = Date.now() * 100;
         this.activeEntry = null;
         this.isOnline = false;
+        this.hasConnectedOnce = false;
         this.failCount = 0;
         this.pollTimer = null;
+        this.lastPostEnd = 0;
+        this.lastPollEnd = 0;
+        this.lastPollRtt = 0;
+        this.diagLog = [];
         this.isDesignView = window.location.pathname === "/design";
         this.registry = new WidgetRegistry();
 
@@ -311,6 +322,7 @@ class EV3App {
 
         window.addEventListener("pagehide", () => this.emergencyStop());
         document.addEventListener("visibilitychange", () => {
+            this.diag(`Tab visibility: ${document.hidden ? "hidden" : "visible"}`, "info");
             if (document.hidden) this.emergencyStop();
         });
 
@@ -467,13 +479,22 @@ class EV3App {
         const isMotorCmd = endpoint === "/api/batch" || endpoint.startsWith("/api/port/");
         const isFastCmd = isMotorCmd || endpoint === "/api/estop";
         const bodyObj = isMotorCmd ? { ...payload, seq: ++this.cmdSeq } : payload;
+        const limitMs = timeoutMs ?? (isFastCmd ? 800 : 3000);
 
         const ctrl = new AbortController();
         if (entry) {
             entry.inFlight = true;
             entry.abort = ctrl;
         }
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? (isFastCmd ? 800 : 3000));
+        const t0 = performance.now();
+        const idleMs = this.lastPostEnd ? Math.round(t0 - this.lastPostEnd) : 0;
+        let timedOut = false;
+        let srv = "--";
+        let outcome = "ok";
+        const timer = setTimeout(() => {
+            timedOut = true;
+            ctrl.abort();
+        }, limitMs);
         try {
             const res = await fetch(endpoint, {
                 method: "POST",
@@ -481,10 +502,29 @@ class EV3App {
                 body: JSON.stringify(bodyObj),
                 signal: ctrl.signal
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            srv = parseProcMs(res);
+            if (!res.ok) {
+                outcome = `HTTP ${res.status}`;
+                throw new Error(outcome);
+            }
             return unwrap(await res.json().catch(() => ({})));
+        } catch (err) {
+            outcome = timedOut ? `timeout(${limitMs}ms)` : (err?.name === "AbortError" ? "cancelled" : (err?.message || String(err)));
+            throw err;
         } finally {
             clearTimeout(timer);
+            const now = performance.now();
+            const rtt = Math.round(now - t0);
+            if (isFastCmd) {
+                this.lastPostEnd = now;
+                if (outcome !== "cancelled" && (outcome !== "ok" || rtt >= 150)) {
+                    const type = outcome === "ok" ? "warn" : "error";
+                    this.diag(
+                        `POST ${endpoint} seq=${bodyObj.seq ?? "-"} rtt=${rtt}ms srv=${srv} idle=${idleMs}ms lastPoll=${this.lastPollRtt}ms (${outcome})`,
+                        type
+                    );
+                }
+            }
             if (entry) {
                 if (entry.abort === ctrl) entry.abort = null;
                 entry.inFlight = false;
@@ -757,10 +797,17 @@ class EV3App {
         clearTimeout(this.pollTimer);
         const tick = async () => {
             const t0 = performance.now();
+            const gapMs = this.lastPollEnd ? Math.round(t0 - this.lastPollEnd) : 0;
             try {
-                const data = await getJson("/api/status", 2000);
+                const { data, srv } = await getJson("/api/status", 2000);
+                const rtt = Math.round(performance.now() - t0);
                 this.failCount = 0;
-                this.setConnectionState(true, Math.round(performance.now() - t0));
+                this.lastPollRtt = rtt;
+                this.setConnectionState(true, rtt);
+
+                if (rtt >= 250 || gapMs >= 1500) {
+                    this.diag(`POLL /api/status rtt=${rtt}ms srv=${srv} gap=${gapMs}ms`, "warn");
+                }
 
                 const volt = data.battery?.voltage_v ?? data.battery_voltage;
                 if (this.dom.batteryVal && volt != null) {
@@ -780,21 +827,37 @@ class EV3App {
                 }
 
                 this.callWidgetHook("onTelemetry", "run-card-", data);
-            } catch (_) {
+            } catch (err) {
+                const rtt = Math.round(performance.now() - t0);
                 this.failCount += 1;
+                this.lastPollRtt = rtt;
+                this.diag(
+                    `POLL /api/status FAILED rtt=${rtt}ms gap=${gapMs}ms fail=${this.failCount} (${err?.name || err?.message || "error"})`,
+                    "error"
+                );
                 if (this.failCount >= 2) {
                     this.setConnectionState(false, 0);
                 }
             } finally {
+                this.lastPollEnd = performance.now();
                 this.pollTimer = setTimeout(tick, 500);
             }
         };
         tick();
     }
 
-    // Updates the footer connection badge and round-trip latency readout.
+    // Updates the footer connection badge, logs state transitions, and updates latency readout.
     setConnectionState(online, rtt) {
+        const prev = this.isOnline;
         this.isOnline = online;
+        if (online) {
+            if (this.hasConnectedOnce && !prev) {
+                this.diag(`Connection restored (Online, rtt=${rtt}ms)`, "info");
+            }
+            this.hasConnectedOnce = true;
+        } else if (prev) {
+            this.diag("Connection lost (Offline)", "error");
+        }
         if (this.dom.connBadge && this.dom.connText) {
             this.dom.connBadge.className = `badge ${online ? "badge-connected" : "badge-disconnected"}`;
             this.dom.connText.textContent = online ? "Online" : "Offline";
@@ -835,13 +898,31 @@ class EV3App {
         });
     }
 
-    // Appends a timestamped diagnostic message to the Design View console.
+    // Records a stall or connection event in the ring buffer, Design View log box, and browser console.
+    diag(msg, type = "warn") {
+        const line = `[${new Date().toLocaleTimeString()}] [DIAG] ${msg}`;
+        this.diagLog.push(line);
+        if (this.diagLog.length > 100) this.diagLog.shift();
+        if (type === "error") {
+            console.error(line);
+        } else if (type === "warn") {
+            console.warn(line);
+        } else {
+            console.info(line);
+        }
+        this.log(`[DIAG] ${msg}`, type);
+    }
+
+    // Appends a timestamped diagnostic message to the Design View console, capped at 200 rows.
     log(msg, type = "info") {
         if (!this.dom.logBox) return;
         const entry = document.createElement("div");
         entry.className = `log-entry log-${type}`;
         entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
         this.dom.logBox.appendChild(entry);
+        while (this.dom.logBox.childElementCount > 200) {
+            this.dom.logBox.firstElementChild?.remove();
+        }
         this.dom.logBox.scrollTop = this.dom.logBox.scrollHeight;
     }
 }

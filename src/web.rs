@@ -10,7 +10,9 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use crate::controller::MotorController;
@@ -203,6 +205,9 @@ pub struct Router {
     controller: Arc<MotorController>,
     assets_dir: PathBuf,
     widgets_dir: PathBuf,
+    start_time: Instant,
+    last_status_ms: AtomicU64,
+    last_cmd_ms: AtomicU64,
 }
 
 impl Router {
@@ -238,7 +243,21 @@ impl Router {
             controller,
             assets_dir: assets_dir.to_path_buf(),
             widgets_dir,
+            start_time: Instant::now(),
+            last_status_ms: AtomicU64::new(0),
+            last_cmd_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Records the current millisecond timestamp in `slot` and returns the gap since the previous call.
+    ///
+    /// Stores `elapsed_ms + 1` in the atomic slot so zero represents "no prior request yet".
+    /// Shared by `/api/status`, `/api/batch`, `/api/port/*`, and `/api/estop` to measure idle gaps
+    /// across worker threads without taking a mutex.
+    fn swap_gap_ms(&self, slot: &AtomicU64) -> Option<u64> {
+        let now = self.start_time.elapsed().as_millis() as u64 + 1;
+        let prev = slot.swap(now, Ordering::Relaxed);
+        (prev > 0).then(|| now.saturating_sub(prev))
     }
 
     /// Evaluates incoming HTTP verb and path to execute endpoint logic.
@@ -258,6 +277,7 @@ impl Router {
     ///
     /// Primary HTTP entry point called by each worker thread in the thread pool.
     pub fn handle_request(&self, mut request: Request) {
+        let t_start = Instant::now();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or("/");
         let method = request.method().clone();
@@ -275,7 +295,7 @@ impl Router {
                 let norm_host = strip_default_port(host);
                 if !norm_origin.eq_ignore_ascii_case(norm_host) {
                     eprintln!("[SECURITY] Rejected cross-origin POST from Origin '{}' targeting Host '{}'", origin, host);
-                    self.respond_json(request, StatusCode(403), &ApiResponse::<()>::err("Cross-origin requests forbidden"));
+                    self.respond_json(request, StatusCode(403), &ApiResponse::<()>::err("Cross-origin requests forbidden"), t_start);
                     return;
                 }
             }
@@ -294,13 +314,13 @@ impl Router {
         match (method, path) {
             // Static Web Assets (supporting GET and HEAD) served from assets_dir on disk
             (Method::Get, "/") | (Method::Head, "/") | (Method::Get, "/run") | (Method::Head, "/run") | (Method::Get, "/design") | (Method::Head, "/design") => {
-                self.serve_asset_file(request, "index.html", "text/html; charset=utf-8", is_head);
+                self.serve_asset_file(request, "index.html", "text/html; charset=utf-8", is_head, t_start);
             }
             (Method::Get, "/style.css") | (Method::Head, "/style.css") => {
-                self.serve_asset_file(request, "style.css", "text/css; charset=utf-8", is_head);
+                self.serve_asset_file(request, "style.css", "text/css; charset=utf-8", is_head, t_start);
             }
             (Method::Get, "/app.js") | (Method::Head, "/app.js") => {
-                self.serve_asset_file(request, "app.js", "application/javascript; charset=utf-8", is_head);
+                self.serve_asset_file(request, "app.js", "application/javascript; charset=utf-8", is_head, t_start);
             }
             (Method::Get, "/favicon.ico") | (Method::Head, "/favicon.ico") => {
                 let res = Response::empty(StatusCode(204));
@@ -309,27 +329,36 @@ impl Router {
 
             // Modular Widget Assets (supporting GET and HEAD)
             (Method::Get, p) if p.starts_with("/widgets/") => {
-                self.handle_widget_request(request, p, false);
+                self.handle_widget_request(request, p, false, t_start);
             }
             (Method::Head, p) if p.starts_with("/widgets/") => {
-                self.handle_widget_request(request, p, true);
+                self.handle_widget_request(request, p, true, t_start);
             }
 
             // Available Widgets Discovery Endpoint
             (Method::Get, "/api/widgets") => {
-                self.handle_list_widgets(request);
+                self.handle_list_widgets(request, t_start);
             }
 
             // Telemetry Endpoint (reads in <0.05ms from RAM cache)
             (Method::Get, "/api/status") => {
+                if let Some(gap_ms) = self.swap_gap_ms(&self.last_status_ms) {
+                    if gap_ms >= 1500 {
+                        eprintln!("[DIAG HTTP GAP] GET /api/status arrived after {}ms", gap_ms);
+                    }
+                }
                 let status = self.controller.get_system_status();
-                self.respond_json(request, StatusCode(200), &ApiResponse::ok(status));
+                let resp_ms = self.respond_json(request, StatusCode(200), &ApiResponse::ok(status), t_start);
+                let total_ms = t_start.elapsed().as_millis();
+                if total_ms >= 50 {
+                    eprintln!("[DIAG SLOW HTTP] GET /api/status total={}ms resp={}ms", total_ms, resp_ms);
+                }
             }
 
             // Clean System Shutdown
             (Method::Post, "/api/shutdown") => {
                 println!("[SYSTEM] System poweroff requested via Web API.");
-                self.respond_json(request, StatusCode(200), &ApiResponse::ok("System is powering off..."));
+                self.respond_json(request, StatusCode(200), &ApiResponse::ok("System is powering off..."), t_start);
                 let is_mock = self.controller.is_mock();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -345,18 +374,23 @@ impl Router {
 
             // Global Emergency Stop
             (Method::Post, "/api/estop") => {
-                match self.controller.emergency_stop() {
-                    Ok(_) => self.respond_json(request, StatusCode(200), &ApiResponse::ok("All motors stopped")),
-                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e)),
+                let idle_ms = self.swap_gap_ms(&self.last_cmd_ms).unwrap_or(0);
+                let resp_ms = match self.controller.emergency_stop() {
+                    Ok(_) => self.respond_json(request, StatusCode(200), &ApiResponse::ok("All motors stopped"), t_start),
+                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e), t_start),
+                };
+                let total_ms = t_start.elapsed().as_millis();
+                if total_ms >= 50 {
+                    eprintln!("[DIAG SLOW HTTP] POST /api/estop total={}ms resp={}ms idle={}ms", total_ms, resp_ms, idle_ms);
                 }
             }
 
             // Rescan Hardware Devices Endpoint
             (Method::Post, "/api/rescan") => {
                 match self.controller.rescan() {
-                    Ok(ports) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(ports)),
-                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e)),
-                }
+                    Ok(ports) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(ports), t_start),
+                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e), t_start),
+                };
             }
 
             // Explicit On-Demand Widget Updater Endpoint
@@ -365,31 +399,46 @@ impl Router {
                     "https://api.github.com/repos/salamanders/ev3_next/contents/web_assets/widgets".to_string()
                 });
                 match crate::updater::check_and_update_widgets(&api_url, &self.widgets_dir, 10) {
-                    Ok(summary) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(summary)),
-                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e)),
-                }
+                    Ok(summary) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(summary), t_start),
+                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e), t_start),
+                };
             }
 
             // Batch Port Commands: POST /api/batch
             (Method::Post, "/api/batch") => {
-                match self.read_json_body::<BatchCommandPayload>(&mut request) {
+                let idle_ms = self.swap_gap_ms(&self.last_cmd_ms).unwrap_or(0);
+                let body_start = Instant::now();
+                let parsed = self.read_json_body::<BatchCommandPayload>(&mut request);
+                let body_ms = body_start.elapsed().as_millis();
+                let (exec_ms, resp_ms) = match parsed {
                     Ok(batch) => {
-                        match self.controller.execute_batch(&batch) {
-                            Ok(results) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(results)),
-                            Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e)),
-                        }
+                        let exec_start = Instant::now();
+                        let res = self.controller.execute_batch(&batch);
+                        let ems = exec_start.elapsed().as_millis();
+                        let rms = match res {
+                            Ok(results) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(results), t_start),
+                            Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e), t_start),
+                        };
+                        (ems, rms)
                     }
-                    Err(e) => self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e)),
+                    Err(e) => (0, self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e), t_start)),
+                };
+                let total_ms = t_start.elapsed().as_millis();
+                if total_ms >= 50 {
+                    eprintln!(
+                        "[DIAG SLOW HTTP] POST /api/batch body={}ms exec={}ms resp={}ms total={}ms idle={}ms",
+                        body_ms, exec_ms, resp_ms, total_ms, idle_ms
+                    );
                 }
             }
 
             // Unified Port Command Endpoint: POST /api/port/{port}
             (Method::Post, p) if p.starts_with("/api/port/") => {
-                self.handle_port_post(request, p);
+                self.handle_port_post(request, p, t_start);
             }
 
             _ => {
-                self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Endpoint not found"));
+                self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Endpoint not found"), t_start);
             }
         }
     }
@@ -399,25 +448,56 @@ impl Router {
     /// Normalizes port name, reads JSON payload, resolves commands, and executes on controller.
     ///
     /// Sub-handler keeping `handle_request` clean and structured.
-    fn handle_port_post(&self, mut request: Request, path: &str) {
+    fn handle_port_post(&self, mut request: Request, path: &str, t_start: Instant) {
+        let idle_ms = self.swap_gap_ms(&self.last_cmd_ms).unwrap_or(0);
         let raw_port = path.trim_start_matches("/api/port/");
         let normalized = match normalize_port_name(raw_port) {
             Some(p) => p,
-            None => return self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(format!("Invalid port: '{}'", raw_port))),
+            None => {
+                self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(format!("Invalid port: '{}'", raw_port)), t_start);
+                return;
+            }
         };
 
+        let body_start = Instant::now();
         let payload = match self.read_json_body::<PortCommandPayload>(&mut request) {
             Ok(p) => p,
-            Err(e) => return self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e)),
+            Err(e) => {
+                let body_ms = body_start.elapsed().as_millis();
+                let resp_ms = self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e), t_start);
+                let total_ms = t_start.elapsed().as_millis();
+                if total_ms >= 50 {
+                    eprintln!(
+                        "[DIAG SLOW HTTP] POST {} body={}ms resp={}ms total={}ms idle={}ms",
+                        path, body_ms, resp_ms, total_ms, idle_ms
+                    );
+                }
+                return;
+            }
         };
+        let body_ms = body_start.elapsed().as_millis();
 
         let max_speed = self.controller.resolve_max_speed(&normalized);
-        match payload.resolve(max_speed) {
-            Ok(cmd) => match self.controller.execute_port_command(&normalized, &cmd, payload.seq) {
-                Ok(msg) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(msg)),
-                Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e)),
-            },
-            Err(e) => self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e)),
+        let exec_start = Instant::now();
+        let (exec_ms, resp_ms) = match payload.resolve(max_speed) {
+            Ok(cmd) => {
+                let res = self.controller.execute_port_command(&normalized, &cmd, payload.seq);
+                let ems = exec_start.elapsed().as_millis();
+                let rms = match res {
+                    Ok(msg) => self.respond_json(request, StatusCode(200), &ApiResponse::ok(msg), t_start),
+                    Err(e) => self.respond_json(request, StatusCode(500), &ApiResponse::<()>::err(e), t_start),
+                };
+                (ems, rms)
+            }
+            Err(e) => (0, self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err(e), t_start)),
+        };
+
+        let total_ms = t_start.elapsed().as_millis();
+        if total_ms >= 50 {
+            eprintln!(
+                "[DIAG SLOW HTTP] POST {} body={}ms exec={}ms resp={}ms total={}ms idle={}ms",
+                path, body_ms, exec_ms, resp_ms, total_ms, idle_ms
+            );
         }
     }
 
@@ -433,7 +513,10 @@ impl Router {
             }
         }
         let mut body = String::new();
-        request.as_reader().take(4096).read_to_string(&mut body).map_err(|e| format!("Failed to read request body: {}", e))?;
+        request.as_reader().take(4096).read_to_string(&mut body).map_err(|e| {
+            eprintln!("[HTTP WARN] Failed to read request body: {}", e);
+            format!("Failed to read request body: {}", e)
+        })?;
         serde_json::from_str::<T>(&body).map_err(|e| format!("Invalid JSON payload: {}", e))
     }
 
@@ -441,7 +524,7 @@ impl Router {
     ///
     /// Scans `self.widgets_dir`, extracts the stem of each `.js` file, sorts the list alphabetically,
     /// and returns it as a JSON array via `GET /api/widgets`.
-    fn handle_list_widgets(&self, request: Request) {
+    fn handle_list_widgets(&self, request: Request, t_start: Instant) {
         let mut names = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.widgets_dir) {
             for entry in entries.flatten() {
@@ -454,17 +537,17 @@ impl Router {
             }
         }
         names.sort();
-        self.respond_json(request, StatusCode(200), &ApiResponse::ok(names));
+        self.respond_json(request, StatusCode(200), &ApiResponse::ok(names), t_start);
     }
 
     /// Resolves and serves widget assets directly from `widgets_dir` on disk.
     ///
     /// Rejects path traversal characters (`..`, null bytes, URL encoded `%2e`), determines Content-Type,
     /// and serves the requested file from `self.widgets_dir`.
-    fn handle_widget_request(&self, request: Request, full_path: &str, is_head: bool) {
+    fn handle_widget_request(&self, request: Request, full_path: &str, is_head: bool, t_start: Instant) {
         let subpath = &full_path["/widgets/".len()..];
         if subpath.is_empty() {
-            self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Widget file not found"));
+            self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Widget file not found"), t_start);
             return;
         }
 
@@ -477,7 +560,7 @@ impl Router {
             || subpath_lower.contains("%2f")
             || subpath_lower.contains("%5c")
         {
-            self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err("Invalid path traversal"));
+            self.respond_json(request, StatusCode(400), &ApiResponse::<()>::err("Invalid path traversal"), t_start);
             return;
         }
 
@@ -501,18 +584,18 @@ impl Router {
             }
         }
 
-        self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Widget file not found"));
+        self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Widget file not found"), t_start);
     }
 
     /// Reads and serves a static file from `assets_dir` on disk.
     ///
     /// Reads `self.assets_dir.join(file_name)` and responds with `200 OK` or `404 Not Found`.
-    fn serve_asset_file(&self, request: Request, file_name: &str, content_type: &str, is_head: bool) {
+    fn serve_asset_file(&self, request: Request, file_name: &str, content_type: &str, is_head: bool, t_start: Instant) {
         let path = self.assets_dir.join(file_name);
         if let Ok(bytes) = std::fs::read(&path) {
             self.respond_static_plain_slice(request, &bytes, content_type, is_head);
         } else {
-            self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Asset file not found"));
+            self.respond_json(request, StatusCode(404), &ApiResponse::<()>::err("Asset file not found"), t_start);
         }
     }
 
@@ -539,26 +622,30 @@ impl Router {
         }
     }
 
-    /// Serializes a struct into a JSON HTTP response.
+    /// Serializes a struct into a JSON HTTP response and returns socket write time in milliseconds.
     ///
-    /// Serializes `data` to a JSON string and sends response with `Cache-Control: no-store`.
-    ///
-    /// Shared by all REST API endpoints.
-    fn respond_json<T: serde::Serialize>(&self, request: Request, status: StatusCode, data: &T) {
+    /// Serializes `data` to JSON, attaches `Cache-Control: no-store` and `X-Proc-Us` (handler time
+    /// before socket write in microseconds), and sends the response. Shared by all REST API endpoints
+    /// so the browser can compare client round-trip time against server processing time.
+    fn respond_json<T: serde::Serialize>(&self, request: Request, status: StatusCode, data: &T, t_start: Instant) -> u128 {
         let json_str = serde_json::to_string(data).unwrap_or_else(|_| "{\"success\":false,\"error\":\"JSON serialization error\"}".into());
+        let proc_us = t_start.elapsed().as_micros().to_string();
         let res = Response::new(
             status,
             vec![
                 Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
                 Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+                Header::from_bytes(&b"X-Proc-Us"[..], proc_us.as_bytes()).unwrap(),
             ],
             Cursor::new(json_str.into_bytes()),
             None,
             None,
         );
+        let resp_start = Instant::now();
         if let Err(e) = request.respond(res) {
-            eprintln!("[HTTP WARN] Failed to send JSON response: {}", e);
+            eprintln!("[HTTP WARN] Failed to send JSON response ({}ms): {}", resp_start.elapsed().as_millis(), e);
         }
+        resp_start.elapsed().as_millis()
     }
 }
 
@@ -695,6 +782,7 @@ mod tests {
         assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
         assert!(resp_str.contains("Cache-Control: no-store"));
         assert!(resp_str.contains("Content-Type: application/json"));
+        assert!(resp_str.contains("X-Proc-Us:"));
 
         // 8. POST /api/rescan
         let resp_str = post_json_http(port, "/api/rescan", "");
@@ -705,6 +793,7 @@ mod tests {
         // 9. POST /api/port/outA
         let resp_str = post_json_http(port, "/api/port/outA", r#"{"speed": 500}"#);
         assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_str.contains("X-Proc-Us:"));
         assert!(resp_str.contains("\"success\":true"));
 
         // 10. POST /api/port/2 (Change sensor mode)

@@ -279,7 +279,12 @@ impl MotorController {
                 }
             }
 
+            let poll_start = Instant::now();
             self.poll_hardware();
+            let poll_ms = poll_start.elapsed().as_millis();
+            if poll_ms >= 100 {
+                eprintln!("[DIAG SLOW POLL] poll_hardware took {} ms", poll_ms);
+            }
 
             if did_rescan {
                 let (lock, cvar) = &*self.rescan_signal;
@@ -289,7 +294,15 @@ impl MotorController {
             }
 
             self.check_watchdogs();
+            let sleep_start = Instant::now();
             thread::sleep(interval);
+            let slept_ms = sleep_start.elapsed().as_millis() as u64;
+            if slept_ms >= self.poll_interval_ms + 250 {
+                eprintln!(
+                    "[DIAG SLOW POLL] poller sleep drifted: expected={} ms actual={} ms",
+                    self.poll_interval_ms, slept_ms
+                );
+            }
         }
     }
 
@@ -358,11 +371,12 @@ impl MotorController {
     /// Shared by `raw_run_forever`, `run_to_rel_pos`, `stop`, and `reset` to eliminate duplicate error conversion and retry code.
     fn with_real_motor(&self, port: &str, mut op: impl FnMut(&Motor) -> std::io::Result<()>) -> Result<(), String> {
         let motor = self.get_real_motor(port, false)?;
-        if op(&motor).is_ok() {
-            return Ok(());
+        if let Err(err) = op(&motor) {
+            eprintln!("[DIAG RESCAN] Port {} cached write failed ({}); rescanning sysfs", port, err);
+            let rescanned = self.get_real_motor(port, true)?;
+            return op(&rescanned).map_err(|e| e.to_string());
         }
-        let rescanned = self.get_real_motor(port, true)?;
-        op(&rescanned).map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// Arms or refreshes the 5-second motor idle watchdog timer.
@@ -494,11 +508,22 @@ impl MotorController {
         cmd: &ResolvedPortCommand,
         seq: Option<u64>,
     ) -> Result<String, String> {
+        let t_start = Instant::now();
         let mut seqs = self.cmd_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_ms = t_start.elapsed().as_millis();
         if !Self::accept_motor_seq(&mut seqs, port, seq) {
             return Ok(format!("Ignored stale command on Port {}", port));
         }
-        self.execute_port_command_inner(port, cmd)
+        let t_exec = Instant::now();
+        let res = self.execute_port_command_inner(port, cmd);
+        let exec_ms = t_exec.elapsed().as_millis();
+        if lock_ms + exec_ms >= 20 {
+            eprintln!(
+                "[DIAG SLOW CMD] port={} seq={:?} lock={}ms exec={}ms",
+                port, seq, lock_ms, exec_ms
+            );
+        }
+        res
     }
 
     fn execute_port_command_inner(
@@ -675,7 +700,10 @@ impl MotorController {
     ///
     /// Called by `POST /api/batch` for multi-motor synchronization.
     pub fn execute_batch(&self, batch: &BatchCommandPayload) -> Result<Vec<String>, String> {
+        let t_start = Instant::now();
         let mut seqs = self.cmd_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_ms = t_start.elapsed().as_millis();
+        let t_exec = Instant::now();
         let mut results = Vec::new();
         let mut errors = Vec::new();
         let mut touched_motor = false;
@@ -715,6 +743,17 @@ impl MotorController {
 
         if touched_motor {
             self.arm_watchdog(batch.heartbeat_ms);
+        }
+
+        let exec_ms = t_exec.elapsed().as_millis();
+        if lock_ms + exec_ms >= 20 {
+            eprintln!(
+                "[DIAG SLOW CMD] batch n={} seq={:?} lock={}ms exec={}ms",
+                batch.commands.len(),
+                batch.seq,
+                lock_ms,
+                exec_ms
+            );
         }
 
         if !errors.is_empty() {

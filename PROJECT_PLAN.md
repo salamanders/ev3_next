@@ -1441,7 +1441,26 @@ Any agent implementing Phase 7, Phase 8, and `BUG-14` through `BUG-47` must foll
 
 ---
 
-## 32. Historical Bug & Remediation Archive (BUG-01 to BUG-47)
+## 32. Phase 29: Low-Overhead Idle Stall Diagnostic Logging
+
+### 32.1 Architectural Decisions
+
+| Area | Status | Implementation & Rationale |
+| :--- | :--- | :--- |
+| **Server Timing Header (`X-Proc-Us`) & Threshold HTTP Logging** | `[IMPLEMENTED]` | Added lock-free `AtomicU64` arrival gap tracking and `X-Proc-Us` handler timing header in [`src/web.rs`](src/web.rs). Logs `[DIAG SLOW HTTP]` only when total request handling is `>= 50 ms` and `[DIAG HTTP GAP]` when `GET /api/status` arrives after `>= 1500 ms`, keeping normal requests silent. |
+| **Controller Lock, Sysfs Rescan, and Poller Drift Logging** | `[IMPLEMENTED]` | Added threshold-only `[DIAG SLOW CMD]` (`>= 20 ms`), `[DIAG RESCAN]` on cached handle write failure, and `[DIAG SLOW POLL]` (`>= 100 ms` poll or `>= 250 ms` sleep drift) in [`src/controller.rs`](src/controller.rs). |
+| **Wi-Fi Power-Save & USB Autosuspend Boot Diagnostics** | `[IMPLEMENTED]` | Updated [`WifiManager::disable_power_save`](src/sysfs/wifi.rs) to log exact `iw`/`iwconfig` status and `wlan0` kernel driver plus USB `power/control` and `autosuspend_delay_ms` once on connect. |
+| **Browser Stall Ring Buffer & Design Log Output** | `[IMPLEMENTED]` | Updated [`web_assets/app.js`](web_assets/app.js) to compare client RTT against `X-Proc-Us` and idle gap, logging slow/failed fast POSTs (`>= 150 ms` or timeout), slow/failed status polls (`>= 250 ms` or `>= 1500 ms` gap), connection transitions, and tab visibility changes to `ev3App.diagLog`, browser console, and the Design View log box (capped at 200 rows). |
+
+### 32.2 Implementation Checklist
+
+- [x] **Step 29.1: Backend Wi-Fi, Controller, and HTTP Diagnostic Logging (`src/sysfs/wifi.rs`, `src/controller.rs`, `src/web.rs`)**
+- [x] **Step 29.2: Frontend Timing, Idle Gap, and Log Box Diagnostics (`web_assets/app.js`)**
+- [x] **Step 29.3: Verification (`node --check`, `cargo test`, Host Mock Server on Port 8080)**
+
+---
+
+## 33. Historical Bug & Remediation Archive (BUG-01 to BUG-47)
 
 ### 32.1 Overview & Former `/archive/` Contents
 
